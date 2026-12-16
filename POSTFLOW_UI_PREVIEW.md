@@ -1,0 +1,2 @@
+# Premium UI preview
+Shared dark/light visual system based on the approved PDF direction. Applies to existing screens and dialogs, including forms, calendar, composer and automation. Native navigation gains icons. No changes to ZIP parsing, publishing or persistence. This is a first styling pass, not a pixel-perfect implementation of all 47 mockups. Native PIN and widget redesign and device visual QA remain pending.

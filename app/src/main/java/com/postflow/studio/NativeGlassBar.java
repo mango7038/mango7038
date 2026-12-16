@@ -41,8 +41,8 @@ public final class NativeGlassBar extends FrameLayout {
         for(int i=0;i<5;i++){
             final int n=i;
             TextView tab=new TextView(activity);tabs[i]=tab;
-            tab.setText(TITLES[i]);tab.setTextSize(11.5f);
-            tab.setGravity(Gravity.CENTER);tab.setSingleLine(true);
+            tab.setText(new String[]{"⌂","▦","+","▧","☷"}[i]+"\n"+TITLES[i]);tab.setTextSize(11.5f);
+            tab.setGravity(Gravity.CENTER);tab.setSingleLine(false);
             tab.setContentDescription(TITLES[i]);tab.setFocusable(true);
             LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-1,1f);
             lp.setMargins(dp(3),dp(11),dp(3),dp(11));
@@ -62,7 +62,7 @@ public final class NativeGlassBar extends FrameLayout {
             final boolean active=i==index;
             tabs[i].setTextColor(active?Color.WHITE:0xffe4e7f2);
             GradientDrawable pill=new GradientDrawable();
-            pill.setColor(active?0xff6455bb:Color.TRANSPARENT);
+            pill.setColor(active?0xff694bc8:Color.TRANSPARENT);
             pill.setCornerRadius(dp(16));
             if(active)pill.setStroke(dp(1),0x40ffffff);
             tabs[i].setBackground(pill);

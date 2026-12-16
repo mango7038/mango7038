@@ -101,6 +101,8 @@ jobs:
         run: node tests/large-zip-preview-runtime.test.js
       - name: Verify v8.4 preview safety and caption fixtures
         run: node tests/v84-preview.test.mjs
+      - name: Verify v8.4.1 account and publishing reliability
+        run: node tests/v841-reliability.test.mjs
       - name: Build permanently signed release APK
         run: gradle --no-daemon --stacktrace :app:assembleRelease
       - name: Validate APK signature
@@ -121,11 +123,11 @@ jobs:
           "$AAPT" dump badging "$APK" > "$RUNNER_TEMP/postflow-badging.txt"
           head -n 15 "$RUNNER_TEMP/postflow-badging.txt"
           grep -q "name='com.postflow.studio.permanent'" "$RUNNER_TEMP/postflow-badging.txt"
-          grep -q "versionCode='22'" "$RUNNER_TEMP/postflow-badging.txt"
+          grep -q "versionCode='23'" "$RUNNER_TEMP/postflow-badging.txt"
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: PostFlow-Studio-8.4.0-preview.1
+          name: PostFlow-Studio-8.4.1-preview.1
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error

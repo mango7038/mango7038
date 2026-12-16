@@ -88,6 +88,7 @@ public final class NativeBridge {
         new Thread(()->{
             java.net.HttpURLConnection c=null;
             File temporaryStory=null;
+            boolean requestStarted=false;
             try{
                 if(!MediaContentProvider.valid(mediaId)||!clientId.matches("[A-Za-z0-9_-]{12,100}")
                     ||!java.util.Arrays.asList("facebook","instagram","google").contains(platform)
@@ -110,9 +111,10 @@ public final class NativeBridge {
                 java.net.URL url=new java.net.URL("https://graphicanest.in/wp-json/postflow/v1/jobs");
                 c=(java.net.HttpURLConnection)url.openConnection();
                 c.setRequestMethod("POST");c.setConnectTimeout(16000);c.setReadTimeout(35000);
-                c.setDoOutput(true);c.setChunkedStreamingMode(65536);
+                c.setDoOutput(true);c.setChunkedStreamingMode(65536);c.setInstanceFollowRedirects(false);
                 c.setRequestProperty("Authorization","Bearer "+wordpressKey());
                 c.setRequestProperty("Content-Type","multipart/form-data; boundary="+boundary);
+                requestStarted=true;
                 try(java.io.OutputStream out=c.getOutputStream()){
                     writeField(out,boundary,"platform",platform);writeField(out,boundary,"external_id",externalId);
                     writeField(out,boundary,"placement",placement);writeField(out,boundary,"caption",caption==null?"":caption);
@@ -134,7 +136,7 @@ public final class NativeBridge {
                 else {result.put("error",safeWordPressError(body,"WordPress upload rejected (HTTP "+code+")"));result.put("error_code",code);}
                 sendPublishResult(result.toString());
             }catch(Exception ex){
-                try{org.json.JSONObject result=new org.json.JSONObject();result.put("client_id",clientId);result.put("ok",false);result.put("error","Upload failed. Check connection and media; retry carefully.");sendPublishResult(result.toString());}catch(Exception ignored){}
+                try{org.json.JSONObject result=new org.json.JSONObject();result.put("client_id",clientId);result.put("ok",false);result.put("definitely_not_sent",!requestStarted);result.put("error",requestStarted?"Upload response uncertain. Refresh server jobs before retry.":"Upload could not start. Check media and connection.");sendPublishResult(result.toString());}catch(Exception ignored){}
             }finally{if(c!=null)c.disconnect();if(temporaryStory!=null)temporaryStory.delete();}
         }).start();
     }
@@ -145,6 +147,7 @@ public final class NativeBridge {
     @JavascriptInterface public void queueWordPressCarousel(String idsJson,String clientId,String platform,String externalId,String caption,long scheduledAt){
         new Thread(()->{
             java.net.HttpURLConnection c=null;
+            boolean requestStarted=false;
             try{
                 org.json.JSONArray ids=new org.json.JSONArray(idsJson);
                 if(ids.length()<2||ids.length()>10||!clientId.matches("[A-Za-z0-9_-]{12,100}")
@@ -165,9 +168,10 @@ public final class NativeBridge {
                 }
                 String boundary="PFC"+java.util.UUID.randomUUID().toString().replace("-","");
                 c=(java.net.HttpURLConnection)new java.net.URL("https://graphicanest.in/wp-json/postflow/v1/jobs").openConnection();
-                c.setRequestMethod("POST");c.setConnectTimeout(16000);c.setReadTimeout(60000);c.setDoOutput(true);c.setChunkedStreamingMode(65536);
+                c.setRequestMethod("POST");c.setConnectTimeout(16000);c.setReadTimeout(60000);c.setDoOutput(true);c.setChunkedStreamingMode(65536);c.setInstanceFollowRedirects(false);
                 c.setRequestProperty("Authorization","Bearer "+wordpressKey());
                 c.setRequestProperty("Content-Type","multipart/form-data; boundary="+boundary);
+                requestStarted=true;
                 try(java.io.OutputStream out=c.getOutputStream()){
                     writeField(out,boundary,"platform",platform);writeField(out,boundary,"external_id",externalId);
                     writeField(out,boundary,"placement","carousel");writeField(out,boundary,"caption",caption==null?"":caption);
@@ -194,7 +198,7 @@ public final class NativeBridge {
                 else {result.put("error",safeWordPressError(response,"Carousel upload rejected (HTTP "+status+")"));result.put("error_code",status);}
                 sendPublishResult(result.toString());
             }catch(Exception e){
-                try{org.json.JSONObject o=new org.json.JSONObject();o.put("client_id",clientId);o.put("ok",false);o.put("error","Carousel upload failed. Check images or connection.");sendPublishResult(o.toString());}catch(Exception ignored){}
+                try{org.json.JSONObject o=new org.json.JSONObject();o.put("client_id",clientId);o.put("ok",false);o.put("definitely_not_sent",!requestStarted);o.put("error",requestStarted?"Carousel response uncertain. Refresh server jobs before retry.":"Carousel upload could not start. Check images and connection.");sendPublishResult(o.toString());}catch(Exception ignored){}
             }finally{if(c!=null)c.disconnect();}
         }).start();
     }

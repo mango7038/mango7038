@@ -8,8 +8,8 @@ android {
         applicationId 'com.postflow.studio.permanent'
         minSdk 26
         targetSdk 35
-        versionCode 22
-        versionName '8.4.0-preview.1'
+        versionCode 23
+        versionName '8.4.1-preview.1'
     }
     signingConfigs {
         stable {

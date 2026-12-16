@@ -334,20 +334,62 @@ function setReviewOffset(minutes){
 function localPublishingJobs(post){
  return Object.values(state.wpPendingJobs||{}).filter(j=>j.postId===post.id);
 }
+
+function pf841JobMatches(local,key,remote){
+ if(!local||!remote||!local.platform||!local.external_id||!local.placement)return false;
+ if(String(remote.platform)!==String(local.platform)||String(remote.external_id)!==String(local.external_id)||String(remote.placement)!==String(local.placement))return false;
+ if(remote.client_job_id)return String(remote.client_job_id)===String(key);
+ return Number(local.serverId)>0&&Number(local.serverId)===Number(remote.id);
+}
+function pf841JobBlocks(j){
+ return !!j&&!['cancelled','canceled','rejected_before_upload'].includes(j.status);
+}
+function pf841ResolvePost(entries,remote,now){
+ if(!entries.length)return null;
+ const states=entries.map(([key,local])=>{
+  const matched=remote.filter(r=>pf841JobMatches(local,key,r));
+  if(matched.length>1)return 'verification';
+  const r=matched[0];
+  if(r){
+   if(r.status==='published')return r.verification_status==='verified'?'published':'verification';
+   if(['awaiting_verification','verification_pending'].includes(r.status))return 'verification';
+   if(['failed','attention','error'].includes(r.status))return 'failed';
+   if(['cancelled','canceled'].includes(r.status))return 'cancelled';
+   if(['scheduled','processing','retry'].includes(r.status))return r.status==='retry'?'scheduled':r.status;
+   return 'verification';
+  }
+  if(local.status==='rejected_before_upload')return 'failed';
+  if(['cancelled','canceled'].includes(local.status))return 'cancelled';
+  if(local.status==='uploading'&&local.startedAt&&now-local.startedAt<10*60000)return 'uploading';
+  if(local.status==='uploading'&&!local.startedAt)return 'verification';
+  return 'verification';
+ });
+ if(states.every(x=>x==='published'))return 'published';
+ if(states.every(x=>x==='cancelled'))return 'cancelled';
+ if(states.includes('published')&&states.some(x=>x!=='published'))return 'partial';
+ if(states.includes('verification'))return 'verification';
+ if(states.includes('failed'))return 'failed';
+ if(states.includes('uploading'))return 'uploading';
+ if(states.includes('processing'))return 'processing';
+ if(states.includes('scheduled'))return 'scheduled';
+ return 'verification';
+}
+function pf841PostScope(p){
+ const keys=new Set(Array.isArray(p.workspaces)?p.workspaces.filter(Boolean):[]);
+ for(const a of state.wpAccounts||[]){const prefix=a.platform+'_'+a.external_id+':';if((p.wpSelected||[]).some(x=>String(x).startsWith(prefix)))keys.add(accountKey(a));}
+ for(const job of localPublishingJobs(p))if(job.platform&&job.external_id)keys.add(job.platform+':'+job.external_id);
+ return keys;
+}
+function pf841TargetsAllowed(p,targets){
+ const scope=pf841PostScope(p);
+ return targets.length>0&&targets.every(({a})=>(state.wpAccounts||[]).some(x=>accountKey(x)===accountKey(a))&&(!scope.size||scope.has(accountKey(a))));
+}
+function pf841HasDuplicate(p,targets){
+ return targets.some(({a,placement})=>localPublishingJobs(p).some(j=>pf841JobBlocks(j)&&(!j.platform||!j.external_id||!j.placement||(j.platform===a.platform&&String(j.external_id)===String(a.external_id)&&j.placement===placement))));
+}
+
 function postTrackingState(post){
- const jobs=localPublishingJobs(post);
- const localIds=Object.entries(state.wpPendingJobs||{}).filter(([,v])=>v.postId===post.id).map(([key])=>key);
- const serverJobs=(state.wpServerJobs||[]).filter(j=>jobs.some(k=>Number(k.serverId||0)===Number(j.id))||(j.client_job_id&&localIds.includes(String(j.client_job_id))));
- if(!jobs.length)return null;
- if(serverJobs.some(j=>['failed','attention','error'].includes(j.status))&&serverJobs.some(j=>j.status==='published'&&j.verification_status==='verified'))return 'partial';
- if(serverJobs.length>=jobs.length&&serverJobs.every(j=>j.status==='published'&&j.verification_status==='verified'))return 'published';
- if(serverJobs.some(j=>j.status==='awaiting_verification'||(j.status==='published'&&j.verification_status!=='verified')))return 'verification';
- if(serverJobs.some(j=>j.status==='failed'||j.status==='attention'||j.status==='error'))return 'failed';
- if(jobs.some(j=>['uploading','pending','upload_requested'].includes(j.status)))return 'uploading';
- if(serverJobs.some(j=>j.status==='processing')||jobs.some(j=>j.status==='processing'))return 'processing';
- if(serverJobs.some(j=>j.status==='scheduled')||jobs.some(j=>j.status==='scheduled'))return 'scheduled';
- if(jobs.some(j=>j.status==='upload_failed'))return 'failed';
- return null;
+ return pf841ResolvePost(Object.entries(state.wpPendingJobs||{}).filter(([,j])=>j.postId===post.id),state.wpServerJobs||[],Date.now());
 }
 function reconcileServerJobs(){
  for(const p of state.posts){
@@ -359,6 +401,7 @@ function reconcileServerJobs(){
   else if(status==='processing')p.status='processing';
   else if(status==='uploading')p.status='uploading';
   else if(status==='scheduled')p.status='scheduled';
+  else if(status==='cancelled')p.status='draft';
  }
 }
 let postSubmitBusy=false;
@@ -377,7 +420,7 @@ function animatePageEnter(){const el=document.getElementById('page');if(!el)retu
 function toast(msg){let el=document.getElementById('toast');el.textContent=msg;el.classList.remove('hidden');setTimeout(()=>el.classList.add('hidden'),2900)}
 function btn(label,fn,cls='secondary'){return `<button class="btn ${cls}" onclick="${fn}">${label}</button>`}
 function media(p){return p.thumb?`<img class="thumb" src="${p.thumb}">`:`<div class="thumb">${p.kind==='reel'?'▶':'▧'}</div>`}
-function tag(p){const tracked=postTrackingState(p);if(tracked==='published')return '<span class="tag green">Verified Published ✓</span>';if(tracked==='verification')return '<span class="tag">Verification pending</span>';if(tracked==='failed'||tracked==='partial')return '<span class="tag red">Publishing needs attention</span>';if(tracked==='processing')return '<span class="tag">Processing</span>';if(tracked==='uploading')return '<span class="tag">Uploading…</span>';if(tracked==='scheduled')return '<span class="tag green">Scheduled on server</span>';return p.status==='published'?'<span class="tag">Locally marked published · unverified</span>':p.status==='awaiting_verification'?'<span class="tag">Verification pending</span>':p.status==='uploading'?'<span class="tag">Preparing upload…</span>':p.status==='processing'?'<span class="tag">Processing</span>':p.status==='attention'?'<span class="tag red">Needs attention</span>':p.status==='draft'?'<span class="tag">Draft</span>':p.status==='paused'?'<span class="tag red">Paused</span>':due(p)?'<span class="tag red">No linked server job · overdue</span>':p.status==='manually_posted'?'<span class="tag green">Manual ✓</span>':p.status==='scheduled'&&!localPublishingJobs(p).length?'<span class="tag">Local calendar only</span>':'<span class="tag green">Scheduled</span>'}
+function tag(p){const tracked=postTrackingState(p);if(tracked==='published')return '<span class="tag green">Verified Published ✓</span>';if(tracked==='verification')return '<span class="tag">Verification pending</span>';if(tracked==='failed'||tracked==='partial')return '<span class="tag red">Publishing needs attention</span>';if(tracked==='processing')return '<span class="tag">Processing</span>';if(tracked==='cancelled')return '<span class="tag">Cancelled on server</span>';if(tracked==='uploading')return '<span class="tag">Uploading…</span>';if(tracked==='scheduled')return '<span class="tag green">Scheduled on server</span>';return p.status==='published'?'<span class="tag">Locally marked published · unverified</span>':p.status==='awaiting_verification'?'<span class="tag">Verification pending</span>':p.status==='uploading'?'<span class="tag">Preparing upload…</span>':p.status==='processing'?'<span class="tag">Processing</span>':p.status==='attention'?'<span class="tag red">Needs attention</span>':p.status==='draft'?'<span class="tag">Draft</span>':p.status==='paused'?'<span class="tag red">Paused</span>':due(p)?'<span class="tag red">No linked server job · overdue</span>':p.status==='manually_posted'?'<span class="tag green">Manual ✓</span>':p.status==='scheduled'&&!localPublishingJobs(p).length?'<span class="tag">Local calendar only</span>':'<span class="tag green">Scheduled</span>'}
 let pfLibraryView='list',pfLibraryFilter='all';
 function pfLibrarySetView(view){pfLibraryView=view==='grid'?'grid':'list';render();}
 function pfLibrarySetFilter(filter){pfLibraryFilter=filter;render();}
@@ -590,17 +633,14 @@ function openMenu(){
  main.map(([p,t])=>'<button class="btn secondary" onclick="closeModal();route(\''+p+'\')">'+t+'</button>').join('')+
  '</div><details class="advanced-settings"><summary>Advanced tools</summary><div class="pf-menu-options" style="margin-top:12px">'+
  [['events','Festivals & Events'],['brands','Brand Profiles'],['captions','Caption Templates'],['mediaSearch','Media Search'],['trash','Recycle Bin'],['api','API Configuration']].map(([p,t])=>'<button class="btn secondary" onclick="closeModal();'+(p==='api'?'apiManager()':p==='trash'?'recycleBin()':p==='brands'?'brandProfiles()':p==='captions'?'captionLibrary()':p==='mediaSearch'?'mediaSearch()':"route('"+p+"')")+'">'+t+'</button>').join('')+
- '</div></details><p class="sub" style="margin-top:16px">PostFlow Studio 8.4.0 Preview 1 · Publishing results require WordPress verification.</p>'});
+ '</div></details><p class="sub" style="margin-top:16px">PostFlow Studio 8.4.1 Reliability Preview · Publishing results require WordPress verification.</p>'});
 }
 
 function accountKey(a){return String(a.platform)+':'+String(a.external_id);}
 function instagramWorkspaces(){return (state.wpAccounts||[]).filter(a=>a.platform==='instagram');}
 function activeWorkspace(){return instagramWorkspaces().find(a=>accountKey(a)===state.activeWorkspace)||null;}
 function inWorkspace(p){
- const a=activeWorkspace();if(!a)return true;
- if(Array.isArray(p.wpSelected)&&p.wpSelected.length)return p.wpSelected.some(key=>key.startsWith(a.platform+'_'+a.external_id+':'));
- if(Array.isArray(p.workspaces)&&p.workspaces.length)return p.workspaces.includes(accountKey(a));
- const jobs=localPublishingJobs(p);return jobs.length?jobs.some(j=>j.external_id===String(a.external_id)):false;
+ const a=activeWorkspace();return !a||pf841PostScope(p).has(accountKey(a));
 }
 function workspacePosts(posts){return (posts||[]).filter(inWorkspace);}
 function accountWorkspaceBadge(){
@@ -720,7 +760,7 @@ function automationEdit(id){
  if(!accounts.length)return toast('Connect an Instagram account first.');
  const selected=rule?.accountKey||(activeWorkspace()?accountKey(activeWorkspace()):accountKey(accounts[0]));
  const r=rule||{name:'',accountKey:selected,mediaId:'',matchMode:'keywords',keywords:['PRICE'],publicEnabled:true,publicText:'Thanks for commenting! Please check your DM.',dmEnabled:true,dmText:'Hi! Here are the details you requested.',enabled:false};
- const options=accounts.map(a=>'<option value="'+esc(accountKey(a))+'" '+(r.accountKey===accountKey(a)?'selected':'')+'>'+esc(a.name||a.username||a.external_id)+'</option>').join('');
+ const options=accounts.filter(a=>!activeWorkspace()||accountKey(a)===state.activeWorkspace).map(a=>'<option value="'+esc(accountKey(a))+'" '+(r.accountKey===accountKey(a)?'selected':'')+'>'+esc(a.name||a.username||a.external_id)+'</option>').join('');
  editing=id||null;
  showModal({title:id?'Edit Automation':'New Automation',body:
  '<div class="pf-auto-note">Rules can be synced to the deployed Meta webhook server using the Automations screen.</div>'+
@@ -746,6 +786,7 @@ function automationValidate(r){
  if(!r.name)return 'Enter a rule name.';
  if(!automationAccounts().some(a=>accountKey(a)===r.accountKey))return 'Select a connected Instagram account.';
  if(document.getElementById('autoScope').value==='specific'&&!/^[0-9]{5,100}$/.test(r.mediaId))return 'Enter a valid numeric Instagram media ID.';
+ if(activeWorkspace()&&r.accountKey!==accountKey(activeWorkspace()))return 'Switch to the matching workspace first.';
  if(r.matchMode==='keywords'&&(!r.keywords.length||r.keywords.length>20))return 'Enter 1 to 20 keywords.';
  if(!r.publicEnabled&&!r.dmEnabled)return 'Enable at least one reply action.';
  if(r.publicEnabled&&!r.publicText)return 'Enter the public reply message.';
@@ -779,10 +820,10 @@ async function automationRequest(path,method='GET',body){
  const data=await response.json();if(!response.ok)throw Error(data.error||'Server error '+response.status);return data;
 }
 async function automationSync(){
- if(!automationSaveConnection())return;try{const data=await automationRequest('/api/rules','PUT',{rules:automationRules()});state.automationSyncStatus='Synced '+data.count+' rule(s) at '+new Date().toLocaleString();save();render();toast('Rules synced to backend.')}catch(e){state.automationSyncStatus='Sync failed: '+String(e.message);save();render();toast('Sync failed. Local rules unchanged.')}
+ const a=activeWorkspace();if(!a)return toast('Select one Instagram workspace before syncing rules.');if(!automationSaveConnection())return;try{const key=accountKey(a),data=await automationRequest('/api/rules','PUT',{accountKey:key,rules:automationRules().filter(r=>r.accountKey===key)});state.automationSyncStatus='Synced '+data.count+' rule(s) at '+new Date().toLocaleString();save();render();toast('Rules synced to backend.')}catch(e){state.automationSyncStatus='Sync failed: '+String(e.message);save();render();toast('Sync failed. Local rules unchanged.')}
 }
 async function automationAnalytics(){
- if(!automationSaveConnection())return;try{const data=await automationRequest('/api/analytics');const el=document.getElementById('autoStats');if(el)el.innerHTML='<b>Delivery Analytics</b><p>Logged attempts: '+Number(data.total||0)+' · Sent: '+Number(data.sent||0)+' · Failed: '+Number(data.failed||0)+' · Queued: '+Number(data.queued||0)+'</p>'+((data.recent||[]).slice(0,12).map(x=>'<p><small>'+esc(x.at)+' · '+esc(x.status)+' · '+esc(x.commentId)+' '+esc(x.error||'')+'</small></p>').join('')||'<p>No deliveries yet.</p>');}catch(e){toast('Analytics unavailable: '+String(e.message))}
+ const a=activeWorkspace();if(!a)return toast('Select one Instagram workspace before viewing delivery analytics.');if(!automationSaveConnection())return;try{const data=await automationRequest('/api/analytics?accountKey='+encodeURIComponent(accountKey(a)));const el=document.getElementById('autoStats');if(el)el.innerHTML='<b>Delivery Analytics</b><p>Logged attempts: '+Number(data.total||0)+' · Sent: '+Number(data.sent||0)+' · Failed: '+Number(data.failed||0)+' · Queued: '+Number(data.queued||0)+'</p>'+((data.recent||[]).slice(0,12).map(x=>'<p><small>'+esc(x.at)+' · '+esc(x.status)+' · '+esc(x.commentId)+' '+esc(x.error||'')+'</small></p>').join('')||'<p>No deliveries yet.</p>');}catch(e){toast('Analytics unavailable: '+String(e.message))}
 }
 function calendarRender(el){let y=calMonth.getFullYear(),m=calMonth.getMonth(),start=(new Date(y,m,1).getDay()+6)%7,last=new Date(y,m+1,0).getDate(),prev=new Date(y,m,0).getDate(),monthstr=calMonth.toLocaleDateString('en-IN',{month:'long',year:'numeric'});let cells='';for(let i=0;i<42;i++){let day=i-start+1,d=new Date(y,m,day),s=`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;cells+=`<button class="day ${day<1||day>last?'disabled':''} ${s===dateLocal()?'today':''} ${s===selectedDay?'selected':''}" onclick="selectDay('${s}')"><strong>${d.getDate()}</strong>${calendarDots(s)}</button>`}el.innerHTML=`<h2>Content Calendar</h2><p class="sub">Scheduled posts, festivals, custom events and birthdays.</p><div class="actions">${btn('Next 30 days','pf84Agenda()','secondary')}</div><div class="card"><div class="monthnav"><button onclick="changeMonth(-1)">‹</button><b>${monthstr}</b><button onclick="changeMonth(1)">›</button></div><div class="calendar">${['M','T','W','T','F','S','S'].map(d=>`<div class="week">${d}</div>`).join('')}${cells}</div>${calendarLegend()}</div><div class="section"><h3>${selectedDay?fmt(selectedDay):'Select a date'}</h3><a onclick="editEvent()">Add Event +</a></div><div class="card">${selectedDay?([ ...workspacePosts(state.posts).filter(p=>p.date===selectedDay).map(postItem),...state.events.filter(e=>e.date===selectedDay||(e.repeat&&e.date.slice(5)===selectedDay.slice(5))).map(eventItem)].join('')||'<div class="empty">Nothing planned on this date.</div>'):'<div class="empty">Tap any date to view or edit scheduled content.</div>'}</div>`}
 function changeMonth(d){calMonth=new Date(calMonth.getFullYear(),calMonth.getMonth()+d,1);render()}
@@ -929,7 +970,7 @@ function moveComposer(delta){
  if(delta>0 && composerStage===1 && !document.getElementById('pTitle')?.value.trim())return toast('Enter post title first');
  setComposerStage(composerStage+delta);
 }
-function hasActiveServerJobs(id){return Object.values(state.wpPendingJobs||{}).some(j=>j.postId===id&&['uploading','scheduled','processing','awaiting_verification','published','attention'].includes(j.status))}
+function hasActiveServerJobs(id){return Object.values(state.wpPendingJobs||{}).some(j=>j.postId===id&&pf841JobBlocks(j))}
 function serverEditWarning(id){const jobs=Object.values(state.wpPendingJobs||{}).filter(j=>j.postId===id&&j.serverId);return jobs.length?'<div class="detail-error"><strong>WordPress publishing job exists</strong><p>You can view this post, but edits here cannot change its live server schedule. Editing is blocked until server-side edit/cancel support is available.</p>'+btn('See Publishing Jobs','closeModal();refreshPublishJobs()','secondary')+'</div>':''}
 function cancelLocalSchedule(id){const p=state.posts.find(x=>x.id===id);if(!p)return;if(hasActiveServerJobs(id))return toast('Server schedule cannot be cancelled here yet.');if(!confirm('Cancel local reminder and keep post as draft?'))return;p.status='draft';save();closeModal();route('queue');toast('Local reminder cancelled. Post saved as draft.')}
 function updateRatioPreview(){const img=document.getElementById('postLargePreview');if(!img)return;const ratio=document.getElementById('pRatio')?.value||'original',fit=document.getElementById('pFit')?.value||'contain';img.style.aspectRatio=ratio==='original'?'auto':ratio.replace(':','/');img.style.height=ratio==='original'?'auto':'min(70vw,420px)';img.style.objectFit=fit==='cover'?'cover':'contain';img.style.background='var(--soft)';}
@@ -1235,8 +1276,9 @@ async function storePost(scheduleNow=false){
   if(editing&&hasActiveServerJobs(editing)){toast('Server job already submitted. Editing here will not update WordPress, so edit is blocked.');return}
   if(!scheduleNow&&status==='scheduled'&&!targets.length){toast('Select destinations or save as Draft');return}
   let old=state.posts.find(x=>x.id===editing)||{},id=editing||uid();
+  if(editing&&scheduleNow&&!pf841TargetsAllowed(old,selectedWP))return toast('This post belongs to another workspace. Duplicate it into the target account first.');
   let accountTargets={};state.accounts.forEach(a=>{let destinations=placementsForAccount(a).map(x=>x[0]).filter(k=>document.getElementById('account_'+a.id+'_'+k)?.checked);if(destinations.length)accountTargets[a.id]=destinations});
-  let post={...old,id,title,date,time,status:scheduleNow?'uploading': 'draft',targets,accountTargets,wpSelected:selectedIds,workspaces:[...new Set(selectedWP.map(({a})=>accountKey(a)).concat(activeWorkspace()?[state.activeWorkspace]:[]))],captionApproved:true,ratio:document.getElementById('pRatio')?.value||'original',fitMode:document.getElementById('pFit')?.value||'contain',storyStyle:document.getElementById('pStoryStyle')?.value||'fit_blur',caption:document.getElementById('pCaption').value,kind:document.getElementById('pKind').value};if(editedPosterFile&&posterPendingLayers){post.posterLayers=posterPendingLayers;post.sourceMediaId=old.sourceMediaId||old.mediaId||null;}
+  let post={...old,id,title,date,time,status:scheduleNow?'uploading': 'draft',targets,accountTargets,wpSelected:selectedIds,workspaces:[...new Set([...pf841PostScope(old),...selectedWP.map(({a})=>accountKey(a)),...(activeWorkspace()?[state.activeWorkspace]:[])])],captionApproved:true,ratio:document.getElementById('pRatio')?.value||'original',fitMode:document.getElementById('pFit')?.value||'contain',storyStyle:document.getElementById('pStoryStyle')?.value||'fit_blur',caption:document.getElementById('pCaption').value,kind:document.getElementById('pKind').value};if(editedPosterFile&&posterPendingLayers){post.posterLayers=posterPendingLayers;post.sourceMediaId=old.sourceMediaId||old.mediaId||null;}
   const carouselFiles=[...pendingCarouselFiles];
   if(carouselFiles.length){
     if(carouselFiles.length>10||carouselFiles.some(f=>!['image/jpeg','image/png'].includes(f.type))){toast('Select up to 10 JPG/PNG images');return}
@@ -1278,7 +1320,7 @@ async function storePost(scheduleNow=false){
   if(!save()){if(!editing)state.posts.pop();return}
   (old.mediaIds?.length?old.mediaIds:[old.mediaId]).filter(Boolean).forEach(id=>{if(!(post.mediaIds||[]).includes(id)&&post.mediaId!==id&&post.sourceMediaId!==id&&!state.posts.some(x=>x.id!==post.id&&(x.mediaId===id||(x.mediaIds||[]).includes(id)||x.sourceMediaId===id)))cleanupMedia(id)});
   editedPosterFile=null;clearSelectedMediaSnapshot();posterPendingLayers=null;pendingCarouselFiles=[];carouselPreviewUrls.forEach(URL.revokeObjectURL);carouselPreviewUrls=[];closeModal();route('queue');
-  if(scheduleNow){submitDirectWordPress(post,selectedWP);toast('Uploading to WordPress. Check Publishing Center for confirmation.');}else toast('Draft saved locally.');
+  if(scheduleNow){if(submitDirectWordPress(post,selectedWP))toast('Uploading to WordPress. Check Publishing Center for confirmation.');}else toast('Draft saved locally.');
   }catch(e){console.error('Post scheduling error',e);toast('Scheduling error: '+String(e.message||e).slice(0,110));}finally{if(scheduleNow)setScheduleBusy(false)}
 }
 function setBulkMode(on){bulkMode=on;bulkSelected.clear();render()}
@@ -1448,7 +1490,8 @@ function wordpressTargetsForImported(post){
  for(const a of accounts){
   const key=accountKey(a);
   if(activeWorkspace()&&key!==state.activeWorkspace)continue;
-  if(post.workspaces?.length&&!post.workspaces.includes(key))continue;
+  if(pf841PostScope(post).size&&!pf841PostScope(post).has(key))continue;
+  if(!explicit.length&&!pf841PostScope(post).size&&!activeWorkspace()&&accounts.length>1)continue;
   const prefix=a.platform+'_'+a.external_id+':';
   let placements=[];
   if(explicit.length){
@@ -1893,7 +1936,7 @@ function saveSettings(){let t=document.getElementById('prefTime').value;if(!t)re
  save();toast('All preferences saved. Android reminders updated.')}
 
 function openPublishPost(id){
- const p=state.posts.find(x=>x.id===id),accounts=(state.wpAccounts||[]).filter(x=>(x.platform==='facebook'||x.platform==='instagram'||(x.platform==='google'&&x.publishing_supported))&&(!activeWorkspace()||accountKey(x)===state.activeWorkspace));
+ const p=state.posts.find(x=>x.id===id),accounts=(state.wpAccounts||[]).filter(x=>(x.platform==='facebook'||x.platform==='instagram'||(x.platform==='google'&&x.publishing_supported))&&(!activeWorkspace()||accountKey(x)===state.activeWorkspace)&&(!p||!pf841PostScope(p).size||pf841PostScope(p).has(accountKey(x))));
  if(!p?.mediaId)return toast('Attach and save media first');
  if(!accounts.length)return toast('Sync connected Instagram/Facebook profiles or Google locations first');
  if(!window.PostFlowNative?.queueWordPressPost||(p.kind==='carousel'&&!window.PostFlowNative?.queueWordPressCarousel))return toast('New Android build required');
@@ -1909,59 +1952,46 @@ function setPublishTimeTenMinutes(){
  const err=document.getElementById('publishTimeError');if(err)err.style.display='none';
 }
 function submitDirectWordPress(p,selected){
- const at=Math.floor(Date.parse(p.date+'T'+p.time+':00+05:30')/1000);
- if(!Number.isFinite(at)||at<Math.floor(Date.now()/1000)+120)return toast('Schedule expired. Edit date/time and try again.');
- if(selected.some(({a,placement})=>Object.values(state.wpPendingJobs||{}).some(j=>j.postId===p.id&&(!j.external_id||(j.external_id===String(a.external_id)&&j.placement===placement))&&['uploading','scheduled','processing','published','awaiting_verification','attention'].includes(j.status))))return toast('A publishing job already exists for one of the selected accounts. Check its status first.');
+ const check=validScheduleIST(p.date,p.time);if(!check.ok){toast(check.message);return false;}
+ if(!pf841TargetsAllowed(p,selected)){toast('Select an authorized destination in this post workspace.');return false;}
+ if(pf841HasDuplicate(p,selected)){toast('A job already exists or its upload is unconfirmed. Check WordPress before any retry.');return false;}
+ if(!hasWordPressPair()||!window.PostFlowNative?.queueWordPressPost){toast('Connect WordPress first.');return false;}
+ if(selected.some(({placement,a})=>placement==='carousel'?(!p.mediaIds||p.mediaIds.length<2||!window.PostFlowNative?.queueWordPressCarousel):(!p.mediaId||(a.platform==='instagram'&&placement==='story'&&!window.PostFlowNative?.queueWordPressPostStyled)))){toast('Media or upload support missing.');return false;}
+ const unique=new Set(),jobs=[];
  state.wpPendingJobs=state.wpPendingJobs||{};
  for(const {a,placement} of selected){
+  const destination=accountKey(a)+':'+placement;if(unique.has(destination))continue;unique.add(destination);
   const key='pf_'+uid().replace(/[^a-zA-Z0-9_-]/g,'');
-  state.wpPendingJobs[key]={title:p.title,postId:p.id,account:a.name,external_id:String(a.external_id),platform:a.platform,placement,status:'uploading',scheduled_at:at};
-  try{
-   if(placement==='carousel'){
-    if(!p.mediaIds||p.mediaIds.length<2)throw Error('Carousel needs 2 or more images.');
-    if(!window.PostFlowNative?.queueWordPressCarousel)throw Error('Carousel upload not supported in this APK.');
-    PostFlowNative.queueWordPressCarousel(JSON.stringify(p.mediaIds),key,a.platform,a.external_id,p.caption||'',at);
-   }else{
-    if(!p.mediaId)throw Error('Image or video is missing.');
-    if(a.platform==='instagram'&&placement==='story'){
-      if(!window.PostFlowNative?.queueWordPressPostStyled)throw Error('Update PostFlow to v8.1.0 for safe Story processing.');
-      PostFlowNative.queueWordPressPostStyled(p.mediaId,key,a.platform,a.external_id,placement,p.caption||'',at,p.storyStyle||'fit_blur');
-    }else PostFlowNative.queueWordPressPost(p.mediaId,key,a.platform,a.external_id,placement,p.caption||'',at);
-   }
-  }catch(e){state.wpPendingJobs[key].status='upload_failed';state.wpPendingJobs[key].error=e.message||'Upload could not start';}
+  state.wpPendingJobs[key]={title:p.title,postId:p.id,account:a.name,external_id:String(a.external_id),platform:a.platform,placement,status:'uploading',startedAt:Date.now(),scheduled_at:check.when};
+  jobs.push({a,placement,key});
  }
- save();
+ const oldStatus=p.status,oldScopes=p.workspaces;
+ p.status='uploading';p.workspaces=[...new Set([...pf841PostScope(p),...jobs.map(({a})=>accountKey(a))])];
+ // Persist all client job IDs before any network side effect.
+ if(!save()){for(const {key} of jobs)delete state.wpPendingJobs[key];p.status=oldStatus;p.workspaces=oldScopes;toast('Cannot persist upload state. Nothing was submitted.');return false;}
+ for(const {a,placement,key} of jobs){
+  try{
+   if(placement==='carousel')PostFlowNative.queueWordPressCarousel(JSON.stringify(p.mediaIds),key,a.platform,a.external_id,p.caption||'',check.when);
+   else if(a.platform==='instagram'&&placement==='story')PostFlowNative.queueWordPressPostStyled(p.mediaId,key,a.platform,a.external_id,placement,p.caption||'',check.when,p.storyStyle||'fit_blur');
+   else PostFlowNative.queueWordPressPost(p.mediaId,key,a.platform,a.external_id,placement,p.caption||'',check.when);
+  }catch(e){state.wpPendingJobs[key].status='attention';state.wpPendingJobs[key].error='Upload invocation unconfirmed; check server before retry.';}
+ }
+ reconcileServerJobs();save();return true;
 }
 function submitPublishPost(id){
  const p=state.posts.find(x=>x.id===id);if(!p)return;
- const date=document.getElementById('publishDate')?.value||p.date;
- const time=document.getElementById('publishTime')?.value||p.time;
- const timestamp=Date.parse(date+'T'+time+':00+05:30');
- const at=Math.floor(timestamp/1000);
- const validation=validScheduleIST(date,time);
- if(!validation.ok){
-   const error=document.getElementById('publishTimeError');
-   const nowIST=new Date().toLocaleString('en-IN',{timeZone:'Asia/Kolkata',dateStyle:'medium',timeStyle:'short'});
-   if(error){error.style.display='block';error.textContent=validation.message;}
-   return;
- }
- const err=document.getElementById('publishTimeError');if(err)err.style.display='none';
- const accounts=(state.wpAccounts||[]).filter(x=>(x.platform==='facebook'||x.platform==='instagram'||(x.platform==='google'&&x.publishing_supported))&&(!activeWorkspace()||accountKey(x)===state.activeWorkspace));
+ const date=document.getElementById('publishDate')?.value||p.date,time=document.getElementById('publishTime')?.value||p.time;
+ const validation=validScheduleIST(date,time),err=document.getElementById('publishTimeError');
+ if(!validation.ok){if(err){err.style.display='block';err.textContent=validation.message;}return;}
+ if(err)err.style.display='none';
+ const accounts=(state.wpAccounts||[]).filter(x=>(x.platform==='facebook'||x.platform==='instagram'||(x.platform==='google'&&x.publishing_supported))&&(!activeWorkspace()||accountKey(x)===state.activeWorkspace)&&(!pf841PostScope(p).size||pf841PostScope(p).has(accountKey(x))));
  const selected=accounts.flatMap((a,i)=>{const placement=document.getElementById('pub_'+i)?.value;return placement?[{a,placement}]:[]});
- if(!selected.length)return toast('Select at least one destination in the active workspace');
- if(selected.some(({a,placement})=>Object.values(state.wpPendingJobs||{}).some(j=>j.postId===id&&(!j.external_id||(j.external_id===String(a.external_id)&&j.placement===placement))&&['uploading','scheduled','processing','published','awaiting_verification','attention'].includes(j.status))))return toast('That account already has a publishing job for this post.');
- if(selected.some(({a,placement})=>Object.values(state.wpPendingJobs||{}).some(j=>j.postId===id&&j.external_id===String(a.external_id)&&j.placement===placement&&j.serverId&&['scheduled','processing','published','attention'].includes(j.status))))return toast('That account already has a server job. Check its status first.');
+ if(!pf841TargetsAllowed(p,selected))return toast('Select an authorized account in this workspace.');
+ if(pf841HasDuplicate(p,selected))return toast('Existing or unconfirmed job. Check server before retrying.');
  if(!confirm('Schedule '+selected.length+' publishing job(s) on WordPress for '+date+' '+time+' IST?'))return;
- state.wpPendingJobs=state.wpPendingJobs||{};
- selected.forEach(({a,placement})=>{
-  const key='pf_'+uid().replace(/[^a-zA-Z0-9_-]/g,'');
-  state.wpPendingJobs[key]={title:p.title,postId:p.id,account:a.name,external_id:String(a.external_id),platform:a.platform,placement,status:'uploading',scheduled_at:at};
-  if(placement==='carousel')PostFlowNative.queueWordPressCarousel(JSON.stringify(p.mediaIds),key,a.platform,a.external_id,p.caption||'',at);else if(a.platform==='instagram'&&placement==='story'){
-      if(!window.PostFlowNative?.queueWordPressPostStyled)throw Error('Update PostFlow to v8.1.0 for safe Story processing.');
-      PostFlowNative.queueWordPressPostStyled(p.mediaId,key,a.platform,a.external_id,placement,p.caption||'',at,p.storyStyle||'fit_blur');
-    }else PostFlowNative.queueWordPressPost(p.mediaId,key,a.platform,a.external_id,placement,p.caption||'',at);
- });
- p.date=date;p.time=time;p.workspaces=[...new Set([...(p.workspaces||[]),...selected.map(x=>accountKey(x.a))])];save();closeModal();route('accounts');toast('Uploading jobs; check Publishing Jobs for results');
+ const oldDate=p.date,oldTime=p.time;p.date=date;p.time=time;
+ if(!submitDirectWordPress(p,selected)){p.date=oldDate;p.time=oldTime;return;}
+ closeModal();route('accounts');toast('Uploading jobs; check Publishing Jobs for confirmation.');
 }
 let silentJobsRefresh=false;
 function refreshPublishJobs(silent=false){
@@ -1972,9 +2002,9 @@ function refreshPublishJobs(silent=false){
 window.onPostFlowPublish=function(raw){
  try{
   const r=JSON.parse(raw);
-  if(r.mutation){if(r.ok&&r.job){state.wpServerJobs=(state.wpServerJobs||[]).map(j=>Number(j.id)===Number(r.job_id)?r.job:j);for(const local of Object.values(state.wpPendingJobs||{})){if(Number(local.serverId)===Number(r.job_id)){local.status=r.job.status;local.scheduled_at=r.job.scheduled_at;local.error=r.job.error||'';}}save();toast(r.mutation==='DELETE'?'Scheduled job cancelled on WordPress':'WordPress job updated');showJobDetail(Number(r.job_id));}else{toast(r.error||'Update was rejected');showJobDetail(Number(r.job_id));}return;}
-  if(r.client_id){const j=(state.wpPendingJobs||{})[r.client_id];if(j){j.status=r.ok?(r.job?.status||'scheduled'):'upload_failed';j.serverId=r.job?.id||null;j.error=r.error||'';if(j.postId){const p=state.posts.find(x=>x.id===j.postId);if(p){const others=Object.values(state.wpPendingJobs||{}).filter(x=>x.postId===j.postId);p.status=others.every(x=>x.status==='upload_failed')?'draft':others.some(x=>x.status==='uploading')?'uploading':'scheduled';}}}reconcileServerJobs();save();toast(r.ok?'WordPress accepted the publishing job':r.error||'Upload failed');if(page==='accounts')render();}
-  else if(Array.isArray(r.jobs)){state.wpJobsLastSyncAt=Date.now();state.wpJobsLastError='';state.wpServerJobs=r.jobs;state.wpServerHealth=r.health||null;for(const j of r.jobs){const local=(state.wpPendingJobs||{})[j.client_job_id];if(local){local.status=j.status;local.published_at=j.published_at||0;local.scheduled_at=j.scheduled_at||local.scheduled_at;local.serverId=j.id;local.error=j.error||'';}}reconcileServerJobs();save();if(silentJobsRefresh){silentJobsRefresh=false;if(['home','queue','library'].includes(page))render();}else showPublishJobs();}
+  if(r.mutation){if(r.ok&&r.job){state.wpServerJobs=(state.wpServerJobs||[]).map(j=>Number(j.id)===Number(r.job_id)?r.job:j);for(const local of Object.values(state.wpPendingJobs||{})){if(Number(local.serverId)===Number(r.job_id)&&String(local.platform)===String(r.job.platform)&&String(local.external_id)===String(r.job.external_id)){local.placement=r.job.placement||local.placement;local.status=r.job.status;local.scheduled_at=r.job.scheduled_at;local.error=r.job.error||'';}}save();toast(r.mutation==='DELETE'?'Scheduled job cancelled on WordPress':'WordPress job updated');showJobDetail(Number(r.job_id));}else{toast(r.error||'Update was rejected');showJobDetail(Number(r.job_id));}return;}
+  if(r.client_id){const local=(state.wpPendingJobs||{})[r.client_id];if(!local)return;const job=r.job;const accepted=r.ok&&job&&Number(job.id)>0&&pf841JobMatches(local,r.client_id,job);if(accepted){local.serverId=job.id;local.status=job.status||'attention';local.error=job.error||'';state.wpServerJobs=(state.wpServerJobs||[]).filter(x=>Number(x.id)!==Number(job.id)).concat(job);}else{local.status=r.definitely_not_sent?'rejected_before_upload':'attention';local.error=r.error||'Server acceptance unconfirmed. Refresh before any retry.';}reconcileServerJobs();save();toast(accepted?'WordPress accepted the publishing job':local.error);if(page==='accounts')render();}
+  else if(Array.isArray(r.jobs)){state.wpJobsLastSyncAt=Date.now();state.wpJobsLastError='';state.wpServerJobs=r.jobs;state.wpServerHealth=r.health||null;for(const j of r.jobs){const local=(state.wpPendingJobs||{})[j.client_job_id];if(local&&pf841JobMatches(local,j.client_job_id,j)){local.status=j.status;local.published_at=j.published_at||0;local.scheduled_at=j.scheduled_at||local.scheduled_at;local.serverId=j.id;local.error=j.error||'';}}reconcileServerJobs();save();if(silentJobsRefresh){silentJobsRefresh=false;if(['home','queue','library'].includes(page))render();}else showPublishJobs();}
   else if(r.error){state.wpJobsLastError=String(r.error).slice(0,400);save();if(!silentJobsRefresh)toast(r.error);silentJobsRefresh=false;}
  }catch(e){toast('Unexpected publishing response');}
 };
@@ -2013,7 +2043,7 @@ function showPublishJobs(){
 function dateTimeLocalIST(unix){if(!unix)return '';const d=new Date((unix+19800)*1000);return d.toISOString().slice(0,16)}
 function openJobEdit(id){
  const j=(state.wpServerJobs||[]).find(x=>Number(x.id)===id);if(!j||j.status!=='scheduled')return toast('Only pending scheduled jobs can be edited');
- const accounts=(state.wpAccounts||[]).filter(a=>a.platform===j.platform);
+ const accounts=(state.wpAccounts||[]).filter(a=>a.platform===j.platform&&String(a.external_id)===String(j.external_id));
  const options=accounts.map(a=>'<option value="'+esc(a.external_id)+'" '+(String(a.external_id)===String(j.external_id)?'selected':'')+'>'+esc(a.name)+'</option>').join('');
  const placements=j.media_count>1?['carousel']:(j.platform==='instagram'?['feed','story','reel']:['feed','story','reel']);
  const picks=placements.map(p=>'<option value="'+p+'" '+(j.placement===p?'selected':'')+'>'+({feed:'Feed post',story:'Story',reel:'Reel',carousel:'Carousel'}[p])+'</option>').join('');
@@ -2025,7 +2055,7 @@ function submitJobEdit(id){
  const [date,time]=raw.split('T'),validation=validScheduleIST(date,time);
  if(!validation.ok)return toast(validation.message);
  const when=validation.when;
- if(!account)return toast('Select a connected account');
+ if(!account||String(account)!==String(j.external_id))return toast('A scheduled job cannot be moved to another account. Cancel it and create a new draft there.');
  if(!confirm('Update this scheduled WordPress job?'))return;
  if(!window.PostFlowNative?.editWordPressJob)return toast('Updated Android app required');
  PostFlowNative.editWordPressJob(id,placement,account,caption,when);closeModal();toast('Sending update to WordPress…');
